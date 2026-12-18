@@ -31,6 +31,10 @@ except Exception as exc:  # missing deps, no key at import time, etc.
 
 app.include_router(medevac_router)
 
+from src.api.jmoc_routes import router as jmoc_router  # noqa: E402  (JMOC planner hub)
+
+app.include_router(jmoc_router)
+
 
 @app.get("/api/medevac/health")
 def medevac_health():

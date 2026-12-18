@@ -452,102 +452,119 @@ class Sim:
     # ------------------------------------------------------------- main loop
     def run(self):
         while self.q:
-            t, _, kind, payload, extra = heapq.heappop(self.q)
-            if t > self.end_time + 1e-9:
+            if not self.step():
                 break
-            self.t = t
-            if kind == EV_CAS:
-                self.cas_pending -= 1
-                p = self.P[payload]
-                p.state = "TACEVAC"
-                p.last_t = t
+        return self
+
+    def run_until(self, t_stop: float):
+        """Process every event up to and including t_stop, then park the clock there.
+        Used by the live JMOC session, where a planner acts between steps."""
+        t_stop = min(t_stop, self.end_time)
+        while self.q and self.q[0][0] <= t_stop + 1e-9:
+            if not self.step():
+                break
+        self.t = max(self.t, t_stop)
+        return self
+
+    def step(self) -> bool:
+        """Pop and process one event. Returns False when the run is over."""
+        t, _, kind, payload, extra = heapq.heappop(self.q)
+        if t > self.end_time + 1e-9:
+            return False
+        self.t = t
+        self._process(t, kind, payload, extra)
+        return not (self.unresolved == 0 and self.cas_pending == 0)
+
+    def _process(self, t, kind, payload, extra):
+        if kind == EV_CAS:
+            self.cas_pending -= 1
+            p = self.P[payload]
+            p.state = "TACEVAC"
+            p.last_t = t
+            self._rehaz(p, t)
+            self._push(t + p.spec.tacevac_h, EV_R1, p.id)
+        elif kind == EV_R1:
+            p = self.P[payload]
+            if p.state == "TACEVAC":
+                self._arrive(p, self.zone[p.spec.zone_id].r1_id, t)
+        elif kind == EV_DEATH:
+            p = self.P[payload]
+            if p.ver == extra and p.state not in TERMINAL:
+                self._kill(p, t, self._cause_for(p))
+        elif kind == EV_READY:
+            p = self.P[payload]
+            if p.state == "HOLD":
+                p.state = "AWAITING"
+                self._log(p, t, "ready for evac")
+        elif kind == EV_SURG_DONE:
+            p = self.P[payload]
+            if p.state == "IN_SURGERY" and p.ver == extra:
+                fs = self.F[p.loc]
+                fs.on_table.remove(p)
+                p.surgery_done = True
+                p.t_surg_end = t
+                p.care = max(p.care, fs.spec.role)
+                self._log(p, t, "surgery done")
+                self._after_treatment(p, fs.spec, t, surgical=True)
+                self._start_surgeries(fs.spec.id, t)
+        elif kind == EV_DISCHARGE:
+            p = self.P[payload]
+            if p.loc:
+                self.F[p.loc].occ.discard(p.id)
+        elif kind == EV_PICKUP:
+            m = self.missions[payload]
+            m.boarded = []
+            a = self.A[m.asset_id]
+            for pid in m.patient_ids:
+                p = self.P[pid]
+                if p.state != "AWAITING" or p.assigned != m.id:
+                    continue
+                self.F[p.loc].occ.discard(pid)
+                p.state = "IN_TRANSIT"
+                p.legs += 1
+                if a.spec.service != p.service and a.spec.service != Service.JOINT:
+                    p.cross_legs += 1
                 self._rehaz(p, t)
-                self._push(t + p.spec.tacevac_h, EV_R1, p.id)
-            elif kind == EV_R1:
-                p = self.P[payload]
-                if p.state == "TACEVAC":
-                    self._arrive(p, self.zone[p.spec.zone_id].r1_id, t)
-            elif kind == EV_DEATH:
-                p = self.P[payload]
-                if p.ver == extra and p.state not in TERMINAL:
-                    self._kill(p, t, self._cause_for(p))
-            elif kind == EV_READY:
-                p = self.P[payload]
-                if p.state == "HOLD":
-                    p.state = "AWAITING"
-                    self._log(p, t, "ready for evac")
-            elif kind == EV_SURG_DONE:
-                p = self.P[payload]
-                if p.state == "IN_SURGERY" and p.ver == extra:
-                    fs = self.F[p.loc]
-                    fs.on_table.remove(p)
-                    p.surgery_done = True
-                    p.t_surg_end = t
-                    p.care = max(p.care, fs.spec.role)
-                    self._log(p, t, "surgery done")
-                    self._after_treatment(p, fs.spec, t, surgical=True)
-                    self._start_surgeries(fs.spec.id, t)
-            elif kind == EV_DISCHARGE:
-                p = self.P[payload]
-                if p.loc:
-                    self.F[p.loc].occ.discard(p.id)
-            elif kind == EV_PICKUP:
-                m = self.missions[payload]
-                m.boarded = []
-                a = self.A[m.asset_id]
+                m.boarded.append(pid)
+                self._log(p, t, f"boarded {a.id} -> {m.dest}")
+        elif kind == EV_ARRIVE:
+            m = self.missions[payload]
+            for pid in (m.boarded or []):
+                p = self.P[pid]
+                if p.state == "IN_TRANSIT":
+                    self._arrive(p, m.dest, t)
+            self._release_inbound(m, m.inbound_held)
+            self._record(m)
+        elif kind in (EV_LOSS_OUT, EV_LOSS_LOADED, EV_LOSS_RET):
+            m = self.missions[payload]
+            self.A[m.asset_id].alive = False
+            self.A[m.asset_id].busy = False
+            if kind == EV_LOSS_OUT:
                 for pid in m.patient_ids:
                     p = self.P[pid]
-                    if p.state != "AWAITING" or p.assigned != m.id:
-                        continue
-                    self.F[p.loc].occ.discard(pid)
-                    p.state = "IN_TRANSIT"
-                    p.legs += 1
-                    if a.spec.service != p.service and a.spec.service != Service.JOINT:
-                        p.cross_legs += 1
-                    self._rehaz(p, t)
-                    m.boarded.append(pid)
-                    self._log(p, t, f"boarded {a.id} -> {m.dest}")
-            elif kind == EV_ARRIVE:
-                m = self.missions[payload]
+                    if p.assigned == m.id:
+                        p.assigned = None
+                        p.transit_mult = 1.0
+            elif kind == EV_LOSS_LOADED:
                 for pid in (m.boarded or []):
                     p = self.P[pid]
                     if p.state == "IN_TRANSIT":
-                        self._arrive(p, m.dest, t)
+                        self._kill(p, t, "LOST_IN_TRANSIT")
+                for pid in m.patient_ids:
+                    p = self.P[pid]
+                    if p.state == "AWAITING" and p.assigned == m.id:
+                        p.assigned = None
+            if kind != EV_LOSS_RET:
                 self._release_inbound(m, m.inbound_held)
                 self._record(m)
-            elif kind in (EV_LOSS_OUT, EV_LOSS_LOADED, EV_LOSS_RET):
-                m = self.missions[payload]
-                self.A[m.asset_id].alive = False
-                self.A[m.asset_id].busy = False
-                if kind == EV_LOSS_OUT:
-                    for pid in m.patient_ids:
-                        p = self.P[pid]
-                        if p.assigned == m.id:
-                            p.assigned = None
-                            p.transit_mult = 1.0
-                elif kind == EV_LOSS_LOADED:
-                    for pid in (m.boarded or []):
-                        p = self.P[pid]
-                        if p.state == "IN_TRANSIT":
-                            self._kill(p, t, "LOST_IN_TRANSIT")
-                    for pid in m.patient_ids:
-                        p = self.P[pid]
-                        if p.state == "AWAITING" and p.assigned == m.id:
-                            p.assigned = None
-                if kind != EV_LOSS_RET:
-                    self._release_inbound(m, m.inbound_held)
-                    self._record(m)
-            elif kind == EV_ASSET_FREE:
-                a = self.A[payload]
-                if a.alive:
-                    a.busy = False
-            elif kind == EV_TICK:
-                self._tick(t)
-                if self.unresolved > 0 and t + self.params["tick_h"] <= self.end_time:
-                    self._push(t + self.params["tick_h"], EV_TICK, None)
-            if self.unresolved == 0 and self.cas_pending == 0:
-                break
-        return self
+        elif kind == EV_ASSET_FREE:
+            a = self.A[payload]
+            if a.alive:
+                a.busy = False
+        elif kind == EV_TICK:
+            self._tick(t)
+            if self.unresolved > 0 and t + self.params["tick_h"] <= self.end_time:
+                self._push(t + self.params["tick_h"], EV_TICK, None)
 
     def _tick(self, t: float):
         before = len(self.ready_patients(t))
